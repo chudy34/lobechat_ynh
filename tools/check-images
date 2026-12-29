@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import tomllib
 
 
@@ -16,10 +17,22 @@ images = re.findall(r"^[ \t]+image:[ \t]+(\S+)", (root / "conf/docker-compose.ym
 if not images:
     sys.exit("No Docker images found in Compose template")
 
+def inspect_with_retries(image):
+    """Registry lookups fail transiently on shared CI runners; retry with backoff."""
+    delay = 2
+    for attempt in range(1, 6):
+        result = subprocess.run(["docker", "manifest", "inspect", image], text=True, capture_output=True)
+        if result.returncode == 0:
+            return result
+        if attempt == 5:
+            sys.exit(f"Cannot pull {image} after 5 attempts: {result.stderr.strip()}")
+        print(f"Attempt {attempt} failed for {image}; retrying in {delay}s", file=sys.stderr)
+        time.sleep(delay)
+        delay *= 2
+
+
 for image in images:
-    result = subprocess.run(["docker", "manifest", "inspect", image], text=True, capture_output=True)
-    if result.returncode:
-        sys.exit(f"Cannot pull {image}: {result.stderr.strip()}")
+    result = inspect_with_retries(image)
     document = json.loads(result.stdout)
     platforms = {
         (entry["platform"].get("os"), entry["platform"].get("architecture"))

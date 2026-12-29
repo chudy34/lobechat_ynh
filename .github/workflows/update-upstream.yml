@@ -29,6 +29,8 @@ jobs:
           echo "image=lobehub/lobehub:${version}" >> "$GITHUB_OUTPUT"
 
       - name: Update pinned LobeHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: tools/update-upstream
 
       - name: Validate package before publishing
