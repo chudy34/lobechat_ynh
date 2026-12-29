@@ -4,9 +4,39 @@ set -euo pipefail
 repo="lobehub/lobehub"
 tag="${1:-}"
 
+# External calls (GitHub API, Docker Hub) fail transiently on shared CI
+# runners: unauthenticated API rate limits (403), brief registry errors.
+# Retry with exponential backoff instead of failing the whole update.
+retry() {
+    local attempt=1 max_attempts=5 delay=2
+    until "$@"; do
+        if (( attempt >= max_attempts )); then
+            echo "Command failed after $max_attempts attempts: $*" >&2
+            return 1
+        fi
+        echo "Attempt $attempt failed; retrying in ${delay}s: $*" >&2
+        sleep "$delay"
+        attempt=$((attempt + 1))
+        delay=$((delay * 2))
+    done
+}
+
+fetch_latest_release() {
+    local -a auth=()
+    # Authenticated requests get a far higher rate limit than the shared
+    # unauthenticated quota of the runner's IP. The workflow passes
+    # GH_TOKEN; locally the call simply stays unauthenticated.
+    if [[ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]]; then
+        auth=(-H "Authorization: Bearer ${GH_TOKEN:-$GITHUB_TOKEN}")
+    fi
+    curl -fsSL "${auth[@]}" \
+        -H "Accept: application/vnd.github+json" \
+        "https://api.github.com/repos/$repo/releases/latest"
+}
+
 if [[ -z "$tag" ]]; then
     echo "Resolving latest GitHub release for $repo..."
-    tag="$(curl -fsSL "https://api.github.com/repos/$repo/releases/latest" | node -e '
+    tag="$(retry fetch_latest_release | node -e '
 let data = "";
 process.stdin.on("data", chunk => data += chunk);
 process.stdin.on("end", () => {
@@ -39,7 +69,7 @@ echo "Updating package to $repo release $tag..."
 
 # A GitHub release can appear before its Docker image is published. Do not
 # move the package to a tag that cannot be installed on either architecture.
-docker manifest inspect "$image" | python3 -c '
+retry docker manifest inspect "$image" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
 platforms = {(m["platform"].get("os"), m["platform"].get("architecture")) for m in data.get("manifests", [])}
